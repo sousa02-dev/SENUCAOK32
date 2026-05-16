@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>9-Ball Pro: High Power & Physics</title>
+    <style>
+        body { margin: 0; background: #1a1a1a; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; font-family: sans-serif; overflow: hidden; touch-action: none; }
+        #overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.95); display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 100; }
+        #btnStart { padding: 20px 45px; font-size: 26px; color: white; background: #076324; border: 4px solid #0a8a33; border-radius: 50px; cursor: pointer; font-weight: bold; text-transform: uppercase; animation: pulse 1.5s infinite; }
+        @keyframes pulse { 0% { transform: scale(1); box-shadow: 0 0 0 rgba(7,99,36,0); } 50% { transform: scale(1.05); box-shadow: 0 0 20px rgba(7,99,36,0.6); } 100% { transform: scale(1); } }
+        #ui { color: white; text-align: center; width: 100%; display: none; position: fixed; top: 10px; z-index: 10; pointer-events: none; }
+        #ui-box { display: inline-block; background: rgba(0,0,0,0.7); padding: 8px 20px; border-radius: 20px; border: 1px solid #444; }
+        canvas { background: #076324; width: 100vw; height: 100vh; touch-action: none; display: none; }
+        .stats { display: flex; gap: 30px; font-weight: bold; font-size: 1.1rem; }
+        .turn-indicator { color: #ffeb3b; font-size: 1.3rem; margin-top: 5px; font-weight: bold; text-shadow: 1px 1px 2px #000; }
+    </style>
+</head>
+<body>
+
+    <div id="overlay">
+        <h1 style="color: white; margin-bottom: 20px; letter-spacing: 2px;">🎱 9-BALL PRO</h1>
+        <button id="btnStart">JOGAR AGORA</button>
+        <p style="color: #888; margin-top: 15px;">Tela cheia e física aprimorada</p>
+    </div>
+
+    <div id="ui">
+        <div id="ui-box">
+            <div class="stats">
+                <div>FASE: <span id="phase">1</span></div>
+                <div>SCORE: <span id="score">0</span></div>
+            </div>
+            <div class="turn-indicator" id="turn">Sua Vez! 👤</div>
+        </div>
+    </div>
+
+    <canvas id="poolTable"></canvas>
+
+<script>
+const canvas = document.getElementById('poolTable');
+const ctx = canvas.getContext('2d');
+const btnStart = document.getElementById('btnStart');
+const overlay = document.getElementById('overlay');
+const ui = document.getElementById('ui');
+
+// Configurações
+const BALL_RADIUS = window.innerWidth < 600 ? 11 : 14;
+const FRICTION = 0.988; // Deslize mais longo
+const WALL_BOUNCE = 0.7;
+let phase = 1, score = 0, currentPlayer = 1, balls = [], particles = [], pockets = [];
+let canShoot = true, isMoving = false, isDragging = false, dragX = 0, dragY = 0;
+
+// Som
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function playSound(freq, vol, type='sine') {
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type; osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(); osc.stop(audioCtx.currentTime + 0.1);
+}
+
+class Particle {
+    constructor(x, y, color) {
+        this.x = x; this.y = y;
+        this.vx = (Math.random() - 0.5) * 10;
+        this.vy = (Math.random() - 0.5) * 10;
+        this.alpha = 1; this.color = color;
+    }
+    draw() {
+        ctx.globalAlpha = this.alpha; ctx.fillStyle = this.color;
+        ctx.beginPath(); ctx.arc(this.x, this.y, 2, 0, Math.PI*2); ctx.fill();
+        ctx.globalAlpha = 1;
+    }
+}
+
+class Ball {
+    constructor(x, y, color, number, isCue = false) {
+        this.x = x; this.y = y; this.vx = 0; this.vy = 0;
+        this.color = color; this.number = number; this.isCue = isCue; this.inPocket = false;
+    }
+    draw() {
+        if (this.inPocket) return;
+        ctx.beginPath(); ctx.arc(this.x, this.y, BALL_RADIUS, 0, Math.PI * 2);
+        ctx.fillStyle = this.color; ctx.fill();
+        // Brilho da bola
+        ctx.beginPath(); ctx.arc(this.x - BALL_RADIUS*0.3, this.y - BALL_RADIUS*0.3, BALL_RADIUS*0.2, 0, Math.PI*2);
+        ctx.fillStyle = "rgba(255,255,255,0.4)"; ctx.fill();
+        if (!this.isCue) {
+            ctx.fillStyle = "white"; ctx.font = `bold ${BALL_RADIUS}px Arial`; ctx.textAlign = "center";
+            ctx.fillText(this.number, this.x, this.y + BALL_RADIUS*0.35);
+        }
+    }
+    update() {
+        if (this.inPocket) return;
+        this.x += this.vx; this.y += this.vy;
+        this.vx *= FRICTION; this.vy *= FRICTION;
+        if (Math.abs(this.vx) < 0.15) this.vx = 0;
+        if (Math.abs(this.vy) < 0.15) this.vy = 0;
+
+        // Colisão Bordas
+        if (this.x < BALL_RADIUS) { this.x = BALL_RADIUS; this.vx *= -WALL_BOUNCE; playSound(120, 0.05); }
+        if (this.x > canvas.width - BALL_RADIUS) { this.x = canvas.width - BALL_RADIUS; this.vx *= -WALL_BOUNCE; playSound(120, 0.05); }
+        if (this.y < BALL_RADIUS) { this.y = BALL_RADIUS; this.vy *= -WALL_BOUNCE; playSound(120, 0.05); }
+        if (this.y > canvas.height - BALL_RADIUS) { this.y = canvas.height - BALL_RADIUS; this.vy *= -WALL_BOUNCE; playSound(120, 0.05); }
+
+        pockets.forEach(p => {
+            if (Math.hypot(this.x - p[0], this.y - p[1]) < BALL_RADIUS * 1.6) {
+                this.inPocket = true; this.vx = 0; this.vy = 0;
+                handlePocket(this, p[0], p[1]);
+            }
+        });
+    }
+}
+
+// Iniciar
+btnStart.onclick = () => {
+    const el = document.documentElement;
+    if (el.requestFullscreen) el.requestFullscreen();
+    overlay.style.display = 'none'; ui.style.display = 'block'; canvas.style.display = 'block';
+    resize(); initGame(); loop();
+};
+
+function resize() {
+    canvas.width = window.innerWidth; canvas.height = window.innerHeight;
+    pockets = [[0,0], [canvas.width/2, 0], [canvas.width,0], [0,canvas.height], [canvas.width/2, canvas.height], [canvas.width,canvas.height]];
+}
+
+function initGame() {
+    balls = [new Ball(canvas.width*0.25, canvas.height*0.5, '#fff', 0, true)];
+    const colors = ["#ffeb3b", "#2196f3", "#f44336", "#9c27b0", "#ff9800", "#4caf50", "#795548", "#212121", "#ffc107"];
+    let startX = canvas.width * 0.7; let startY = canvas.height * 0.5;
+    let pos = [[0,0], [1,-0.6], [1,0.6], [2,-1.2], [2,0], [2,1.2], [3,-0.6], [3,0.6], [4,0]];
+    for(let i=0; i<9; i++) {
+        balls.push(new Ball(startX + pos[i][0]*(BALL_RADIUS*2.1), startY + pos[i][1]*(BALL_RADIUS*2.1), colors[i], i+1));
+    }
+}
+
+function handlePocket(ball, px, py) {
+    playSound(100, 0.2, 'square');
+    for(let i=0; i<15; i++) particles.push(new Particle(px, py, ball.color));
+    if (ball.isCue) {
+        setTimeout(() => { ball.inPocket = false; ball.x = canvas.width*0.25; ball.y = canvas.height*0.5; }, 800);
+    } else if (ball.number === 9) {
+        setTimeout(() => { phase++; initGame(); document.getElementById('phase').innerText = phase; }, 1000);
+    }
+    if(currentPlayer === 1) score += 100;
+    document.getElementById('score').innerText = score;
+}
+
+// Física de impacto real
+function solveCollisions() {
+    for (let i = 0; i < balls.length; i++) {
+        for (let j = i + 1; j < balls.length; j++) {
+            let b1 = balls[i], b2 = balls[j];
+            if (b1.inPocket || b2.inPocket) continue;
+
+            let dx = b2.x - b1.x, dy = b2.y - b1.y;
+            let dist = Math.hypot(dx, dy);
+
+            if (dist < BALL_RADIUS * 2) {
+                // 1. Impedir que entrem uma na outra (Posicionamento)
+                let overlap = (BALL_RADIUS * 2) - dist;
+                let nx = dx / dist; // Normal X
+                let ny = dy / dist; // Normal Y
+                b1.x -= nx * (overlap / 2);
+                b1.y -= ny * (overlap / 2);
+                b2.x += nx * (overlap / 2);
+                b2.y += ny * (overlap / 2);
+
+                // 2. Transferência de Velocidade (Impacto)
+                let v1n = b1.vx * nx + b1.vy * ny;
+                let v2n = b2.vx * nx + b2.vy * ny;
+                let impulse = v1n - v2n;
+                b1.vx -= impulse * nx;
+                b1.vy -= impulse * ny;
+                b2.vx += impulse * nx;
+                b2.vy += impulse * ny;
+
+                playSound(250, 0.1);
+            }
+        }
+    }
+}
+
+// Input
+const getPos = (e) => {
+    const r = canvas.getBoundingClientRect();
+    const t = e.touches ? e.touches[0] : e;
+    return { x: t.clientX - r.left, y: t.clientY - r.top };
+};
+
+canvas.onmousedown = canvas.ontouchstart = (e) => {
+    if (!canShoot || currentPlayer !== 1) return;
+    isDragging = true;
+    const p = getPos(e); dragX = p.x; dragY = p.y;
+};
+window.onmousemove = window.ontouchmove = (e) => { if(isDragging) { const p = getPos(e); dragX = p.x; dragY = p.y; } };
+window.onmouseup = window.ontouchend = () => {
+    if (isDragging) {
+        const cue = balls[0];
+        const dx = cue.x - dragX, dy = cue.y - dragY;
+        const dist = Math.hypot(dx, dy);
+        // FORÇA AUMENTADA: Multiplicador agora é 0.25 (era 0.15)
+        const power = Math.min(dist, 250) * 0.25; 
+        const angle = Math.atan2(dy, dx);
+        cue.vx = Math.cos(angle) * power;
+        cue.vy = Math.sin(angle) * power;
+        isDragging = false; canShoot = false; playSound(300, 0.3);
+    }
+};
+
+function loop() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    // Mesa e Caçapas
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    pockets.forEach(p => { ctx.beginPath(); ctx.arc(p[0], p[1], BALL_RADIUS*1.8, 0, 7); ctx.fill(); });
+
+    // Taco
+    if (isDragging && balls[0]) {
+        const cue = balls[0];
+        const angle = Math.atan2(dragY - cue.y, dragX - cue.x);
+        const dist = Math.min(Math.hypot(dragX - cue.x, dragY - cue.y), 200);
+        ctx.save();
+        ctx.translate(cue.x, cue.y); ctx.rotate(angle);
+        ctx.fillStyle = "#5d3a1a"; ctx.fillRect(dist + BALL_RADIUS + 5, -4, 250, 8);
+        ctx.fillStyle = "#f5deb3"; ctx.fillRect(dist + BALL_RADIUS, -4, 5, 8);
+        ctx.restore();
+        // Linha de mira oposta
+        ctx.beginPath(); ctx.setLineDash([5,5]); ctx.strokeStyle="rgba(255,255,255,0.2)";
+        ctx.moveTo(cue.x, cue.y); ctx.lineTo(cue.x - (dragX-cue.x)*2, cue.y - (dragY-cue.y)*2);
+        ctx.stroke(); ctx.setLineDash([]);
+    }
+
+    isMoving = false;
+    balls.forEach(b => { b.update(); b.draw(); if(b.vx!==0 || b.vy!==0) isMoving = true; });
+    solveCollisions();
+    
+    particles = particles.filter(p => (p.alpha -= 0.02) > 0);
+    particles.forEach(p => p.draw());
+
+    if (!isMoving && !canShoot) {
+        canShoot = true;
+        currentPlayer = currentPlayer === 1 ? 2 : 1;
+        document.getElementById('turn').innerText = currentPlayer === 1 ? "Sua Vez! 👤" : "Vez da CPU... 🤖";
+        if (currentPlayer === 2) setTimeout(cpuPlay, 1000);
+    }
+    requestAnimationFrame(loop);
+}
+
+function cpuPlay() {
+    const targets = balls.filter(b => !b.inPocket && !b.isCue).sort((a,b) => a.number - b.number);
+    if (targets.length > 0) {
+        const t = targets[0];
+        const angle = Math.atan2(t.y - balls[0].y, t.x - balls[0].x);
+        balls[0].vx = Math.cos(angle) * (12 + Math.random()*8);
+        balls[0].vy = Math.sin(angle) * (12 + Math.random()*8);
+        canShoot = false;
+    }
+}
+</script>
+</body>
+</html>
